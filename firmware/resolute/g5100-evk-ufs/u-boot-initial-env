@@ -1,0 +1,54 @@
+arch=arm
+baudrate=921600
+board=genio-pro-5100-evk
+board_name=genio-pro-5100-evk
+boot_a_script=load ${devtype} ${devnum}:${distro_bootpart} ${scriptaddr} ${prefix}${script}; source ${scriptaddr}
+boot_efi_binary=load ${devtype} ${devnum}:${distro_bootpart} ${kernel_addr_r} efi/boot/bootaa64.efi; if fdt addr -q ${fdt_addr_r}; then bootefi ${kernel_addr_r} ${fdt_addr_r};else bootefi ${kernel_addr_r} ${fdtcontroladdr};fi
+boot_efi_bootmgr=if fdt addr -q ${fdt_addr_r}; then bootefi bootmgr ${fdt_addr_r};else bootefi bootmgr;fi
+boot_extlinux=sysboot ${devtype} ${devnum}:${distro_bootpart} any ${scriptaddr} ${prefix}${boot_syslinux_conf}
+boot_net_usb_start=usb start
+boot_prefixes=/ /boot/
+boot_script_dhcp=boot.scr.uimg
+boot_scripts=fitImage
+boot_syslinux_conf=extlinux/extlinux.conf
+boot_targets=scsi2
+bootargs=root=PARTLABEL=rootfs rootwait
+bootcmd=run distro_bootcmd
+bootcmd_scsi2=devnum=2; run scsi_boot
+bootcmd_usb0=devnum=0; run usb_boot
+bootdelay=2
+check_fastboot_entry=setenv fastboot_entry 0
+cpu=armv8
+distro_bootcmd=scsi_need_init=; for target in ${boot_targets}; do if test "${target}" != "fit"; then run dtb_probe; fi; run bootcmd_${target}; done
+dtb_part=firmware
+dtb_path=/FIRMWARE/mediatek/genio-pro-5100-evk/
+dtb_probe=setexpr dtb_file gsub ".*/" "" ${fdtfile}; if load ${storage} ${storage_dev}#${dtb_part} ${fdt_addr_r} ${dtb_path}${dtb_file}; then fdt addr ${fdt_addr_r}; fdt resize ${fdt_resize}; for dtbo in ${list_dtbo}; do if load ${storage} ${storage_dev}#${dtb_part} ${fdtoverlay_addr_r} ${dtb_path}${dtbo}; then fdt apply ${fdtoverlay_addr_r}; fi; done; fi
+efi_dtb_prefixes=${dtb_path} / /dtb/ /dtb/current/
+env_fdt_path=/config/environment
+fdt_addr_r=0x84800000
+fdt_resize=0x100000
+fdtfile=mediatek/mt8894-genio-pro-5100-evk-sku1.dtb
+fdtoverlay_addr_r=0x84c00000
+kernel_addr_r=0x85000000
+kernel_max_blks=0x3000
+load_efi_dtb=load ${devtype} ${devnum}:${distro_bootpart} ${fdt_addr_r} ${prefix}${efi_fdtfile}
+loadaddr=0x85000000
+mtdids=
+mtdparts=
+ramdisk_addr_r=0xb0000000
+scan_dev_for_boot=echo Scanning ${devtype} ${devnum}:${distro_bootpart}...; for prefix in ${boot_prefixes}; do run scan_dev_for_extlinux; run scan_dev_for_scripts; done;run scan_dev_for_efi;
+scan_dev_for_boot_part=if env exists distro_bootpart; then setenv devplist ${distro_bootpart}; else part list ${devtype} ${devnum} devplist; env exists devplist || setenv devplist 1; fi; for distro_bootpart in ${devplist}; do if fstype ${devtype} ${devnum}:${distro_bootpart} bootfstype; then part uuid ${devtype} ${devnum}:${distro_bootpart} distro_bootpart_uuid ; run scan_dev_for_boot; fi; done; setenv devplist
+scan_dev_for_efi=run boot_efi_bootmgr;if test -e ${devtype} ${devnum}:${distro_bootpart} efi/boot/bootaa64.efi; then echo Found EFI removable media binary efi/boot/bootaa64.efi; run boot_efi_binary; echo EFI LOAD FAILED: continuing...; fi
+scan_dev_for_extlinux=if test -e ${devtype} ${devnum}:${distro_bootpart} ${prefix}${boot_syslinux_conf}; then echo Found ${prefix}${boot_syslinux_conf}; run boot_extlinux; echo EXTLINUX FAILED: continuing...; fi
+scan_dev_for_scripts=for script in ${core_boot_scripts}; do if test -e ${devtype} ${devnum}:${distro_bootpart} ${prefix}${script}; then echo Found U-Boot script ${prefix}${script}; run boot_a_script; echo SCRIPT FAILED: continuing...; sleep 3; reset; fi; done
+scriptaddr=0x84000000
+scsi_boot=run scsi_init; if scsi dev ${devnum}; then devtype=scsi; run scan_dev_for_boot_part; fi
+scsi_init=if ${scsi_need_init}; then scsi_need_init=false; scsi scan; fi
+soc=mediatek
+storage=scsi
+storage_dev=2
+usb_boot=usb start; if usb dev ${devnum}; then devtype=usb; run scan_dev_for_boot_part; fi
+usb_ignorelist=0x1050:*,
+vendor=mediatek
+list_dtbo=
+core_boot_scripts=boot.scr.fit boot.scr
