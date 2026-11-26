@@ -16,8 +16,9 @@ USAGE: $0 <server|desktop> <noble|resolute|devel> [ufs]
 Where:
  - SERVER|DESKTOP chooses the server/desktop variant.
  - NOBLE|RESOLUTE|DEVEL chooses the Ubuntu release.
- - The optional UFS argument specifies to build a UFS image for the
-   G1200 instead of a regular eMMC image.
+ - The optional UFS argument specifies to build a UFS image instead of a
+   regular eMMC image. The resolute images require it for now, as they
+   are only built for G5100 and G5100 is UFS only.
 
 EOF
 
@@ -50,11 +51,11 @@ case "$variant" in
 esac
 
 case "$release" in
-  "noble")
-    image_definition="classic/noble/ubuntu-$variant-baoshan.yaml"
+  "noble"|"resolute")
+    image_definition="classic/$release/ubuntu-$variant-baoshan.yaml"
     ;;
-  "resolute"|"devel")
-    image_definition="classic/$release/ubuntu-$variant-generic.yaml"
+  "devel")
+    image_definition="classic/devel/ubuntu-$variant-generic.yaml"
     ;;
   *)
     usage "Release '$release' is not valid."
@@ -72,6 +73,10 @@ case "$storagetype" in
     usage "Storage type '$storagetype' is not valid."
     ;;
 esac
+
+if [ "$release" = "resolute" ] && [ "$storagetype" != "ufs" ]; then
+  usage "The resolute images are only built for UFS, add the 'ufs' argument."
+fi
 
 outdir=$(mktemp -d -p "$PWD" "out.ubuntu-$variant.XXXXXX")
 

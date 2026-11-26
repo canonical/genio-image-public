@@ -4,7 +4,7 @@ revision: 1
 architecture: arm64
 series: resolute
 class: preinstalled
-kernel: linux-image-generic
+kernel: linux-mtk-devel
 gadget:
   url: 'file://../../gadget/baoshan'
   branch: classic
