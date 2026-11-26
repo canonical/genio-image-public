@@ -67,3 +67,19 @@ platforms:
             # .keep means don't change gadget snap.
             gadget: .keep
             sector_size: "4096"
+      resolute:
+        configurations:
+          - type: server
+            suffix: ufs
+            model: ubuntu-server-baoshan.yaml
+            kernel: linux-mtk-devel
+            gadget: baoshan
+            hooks: genio
+            sector_size: "4096"
+          - type: desktop
+            suffix: ufs
+            model: ubuntu-desktop-baoshan.yaml
+            kernel: linux-mtk-devel
+            gadget: baoshan
+            hooks: genio
+            sector_size: "4096"
