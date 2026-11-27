@@ -57,8 +57,9 @@ customization:
     # signed EFI boot chain
     - name: grub-efi-arm64-signed
     - name: shim-signed
-    # for update-grub
-    - name: grub2-common
+    # firmware and defaults of the Genio platforms
+    - name: linux-firmware-mediatek-genio
+    - name: mediatek-genio-defaults
   manual:
     make-dirs:
       - path: /boot/grub
