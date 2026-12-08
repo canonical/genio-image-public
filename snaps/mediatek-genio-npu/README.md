@@ -128,8 +128,26 @@ The included wrapper detects the underlying Genio platform and sets these enviro
 - `NEUROPILOT_NHW_PATH`
 - `LD_LIBRARY_PATH`
 - `PATH`
+- `NEURON_EP_LIB`
 
 This allows a single app Snap to run across multiple supported Genio models without manually selecting runtime paths.
+
+### Registering the ONNX Runtime plugin EP
+
+The bundled ONNX Runtime (1.26 and later) ships the NeuroPilot execution provider as a plugin library, so it is not available until the application registers it. `NEURON_EP_LIB` holds the absolute path of that library (`libonnxruntime_providers_neuropilot.so`) inside the runtime snap:
+
+```python
+import os
+import onnxruntime as ort
+
+ort.register_execution_provider_library("neuropilot", os.environ["NEURON_EP_LIB"])
+devices = [d for d in ort.get_ep_devices() if d.ep_name == "NeuroPilotExecutionProvider"]
+options = ort.SessionOptions()
+options.add_provider_for_devices(devices, {"NEURON_FLAG_USE_FP16": "1"})
+session = ort.InferenceSession("model.onnx", sess_options=options)
+```
+
+Do not pass `providers=` to `InferenceSession` as well: it discards the devices added to the session options.
 
 ## Known limitations
 

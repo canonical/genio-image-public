@@ -14,6 +14,7 @@ case "$APUSYS_HW" in
 esac
 
 export NEUROPILOT_NHW_PATH="$EXPORT_DIR/etc/apusys/$MODEL"
+export NEURON_EP_LIB="$EXPORT_DIR/lib/libonnxruntime_providers_neuropilot.so"
 export LD_LIBRARY_PATH="$EXPORT_DIR/lib:$EXPORT_DIR/$NP_VERSION/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PATH="$EXPORT_DIR/bin:$EXPORT_DIR/$NP_VERSION/bin${PATH:+:$PATH}"
 export PYTHONPATH="$EXPORT_DIR/lib/python3.12/site-packages${PYTHONPATH:+:$PYTHONPATH}"
