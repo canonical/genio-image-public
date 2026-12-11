@@ -42,6 +42,12 @@ parts:
       '*': keys/
     prime:
       - -*
+  # snapd only reads cloud.conf from the gadget root.
+  cloud-config:
+    plugin: dump
+    source: cloud-config
+    prime:
+      - cloud.conf
   gadget:
     after:
       - test-keys
