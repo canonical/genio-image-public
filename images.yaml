@@ -60,12 +60,16 @@ platforms:
             model: ubuntu-core-24-genio-arm64-dangerous.model
             # .keep means don't change gadget snap.
             gadget: .keep
+            local_snaps:
+              - mediatek-genio-kernel=24-devel/edge
             sector_size: "512"
           - type: core
             suffix: ufs
             model: ubuntu-core-24-genio-arm64-dangerous.model
             # .keep means don't change gadget snap.
             gadget: .keep
+            local_snaps:
+              - mediatek-genio-kernel=24-devel/edge
             sector_size: "4096"
       resolute:
         configurations:
