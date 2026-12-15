@@ -1,0 +1,12 @@
+#!/bin/sh
+# snapd only accepts `snap set` for keys when the snap ships a configure
+# hook; validate here so a typo fails at `snap set` time instead of at the
+# next service start.
+case "$(snapctl get backend)" in
+    ""|auto|emmc|ufs) ;;
+    *) echo "backend must be auto, emmc or ufs" >&2; exit 1 ;;
+esac
+case "$(snapctl get ufs-rpmb-region)" in
+    ""|auto|0|1) ;;
+    *) echo "ufs-rpmb-region must be auto, 0 or 1" >&2; exit 1 ;;
+esac

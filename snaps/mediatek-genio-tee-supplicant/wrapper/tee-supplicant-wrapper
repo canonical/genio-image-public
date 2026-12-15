@@ -1,0 +1,98 @@
+#!/bin/sh
+# Pick the eMMC or UFS RPMB backend and the UFS RPMB region, then exec
+# tee-supplicant. Both are fixed by the board image and cannot be queried
+# from the supplicant itself, so they are derived here and can be overridden
+# with `snap set mediatek-genio-tee-supplicant backend=... ufs-rpmb-region=...`.
+set -eu
+
+BACKEND=$(snapctl get backend)
+REGION=$(snapctl get ufs-rpmb-region)
+BACKEND=${BACKEND:-auto}
+REGION=${REGION:-auto}
+
+# Look at the device that holds the system data, not at which RPMB nodes exist:
+# a Genio 1200 booting from UFS can still have an (empty) eMMC with its own
+# RPMB node. The snap's own /writable and / are loop or tmpfs mounts, so the
+# host's mounts under /var/lib/snapd/hostfs are read instead. On Ubuntu Core
+# with full disk encryption the data partition is a dm-crypt device, so the
+# device it sits on is looked up through /sys/class/block/*/slaves. The labels
+# come last because a removable disk can carry a "writable" of its own.
+# Nothing is guessed when none of these resolves to a block device.
+leaf_block() {
+    n=$1
+    while s=$(ls "/sys/class/block/$n/slaves" 2>/dev/null | head -n 1) && [ -n "$s" ]; do
+        n=$s
+    done
+    echo "$n"
+}
+
+root_storage() {
+    {
+        for mp in /var/lib/snapd/hostfs/run/mnt/ubuntu-data \
+                  /var/lib/snapd/hostfs/etc/writable /var/lib/snapd/hostfs; do
+            # the source is the field after the " - <fstype>" separator
+            awk -v mp="$mp" '$5 == mp { for (i = 6; $i != "-"; i++); print $(i + 2) }' \
+                /proc/self/mountinfo
+        done
+        echo /dev/disk/by-label/ubuntu-data
+        echo /dev/disk/by-label/writable
+    } | while read -r src; do
+        dev=$(readlink -f "$src" 2>/dev/null) || continue
+        [ -b "$dev" ] || continue
+        sysdev=$(readlink -f "/sys/class/block/$(leaf_block "${dev##*/}")" 2>/dev/null) || continue
+        case $sysdev in
+            *ufs*) echo ufs; break ;;
+            */mmc*) echo emmc; break ;;
+        esac
+    done
+}
+
+if [ "$BACKEND" = auto ]; then
+    BACKEND=$(root_storage)
+    if [ -z "$BACKEND" ]; then
+        echo "tee-supplicant: cannot tell whether the board uses eMMC or UFS; run: snap set $SNAP_INSTANCE_NAME backend=emmc|ufs" >&2
+        exit 1
+    fi
+fi
+
+region_arg=
+if [ "$BACKEND" = ufs ]; then
+    if [ "$REGION" = auto ]; then
+        # OP-TEE on Genio 720/520 keeps its RPMB in region 1; older SoCs use 0.
+        if tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -qx 'mediatek,mt8391'; then
+            REGION=1
+        else
+            REGION=0
+        fi
+    fi
+    region_arg="--ufs-rpmb-region=$REGION"
+fi
+
+# OP-TEE OS blocks on RPC until a supplicant is attached, and the tee driver
+# may probe after snapd starts us.
+i=0
+while [ ! -e /dev/teepriv0 ]; do
+    i=$((i + 1))
+    [ "$i" -gt 60 ] && { echo "tee-supplicant: /dev/teepriv0 did not appear" >&2; exit 1; }
+    sleep 1
+done
+
+mkdir -p "$SNAP_COMMON/optee-fs" "$SNAP_COMMON/lib/optee_armtz" "$SNAP_COMMON/plugins"
+
+# TAs need nothing here: tee-supplicant looks for <uuid>.ta in the hand-copied
+# directory and in every provider mount, on each request (see the build flags
+# in snapcraft.yaml). It reads only one plugin directory, and only at start-up,
+# so the plugins of the connected providers are linked into it now. Only links
+# are replaced: a plugin copied there by hand stays.
+find "$SNAP_COMMON/plugins" -maxdepth 1 -type l -delete
+for f in "$SNAP"/providers/*/usr/lib/tee-supplicant/plugins/*.plugin; do
+    [ -e "$f" ] && ln -sf "$f" "$SNAP_COMMON/plugins/${f##*/}"
+done
+
+echo "tee-supplicant: $BACKEND RPMB backend ${region_arg:+($region_arg)}" >&2
+# shellcheck disable=SC2086 # region_arg is empty or one word
+exec "$SNAP/usr/sbin/tee-supplicant" "--rpmb-backend=$BACKEND" $region_arg \
+    --fs-parent-path "$SNAP_COMMON/optee-fs" \
+    --ta-dir lib/optee_armtz \
+    --plugin-path "$SNAP_COMMON/plugins" \
+    /dev/teepriv0

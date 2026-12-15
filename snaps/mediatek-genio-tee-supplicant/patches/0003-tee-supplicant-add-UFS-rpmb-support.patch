@@ -1,0 +1,1309 @@
+From f92e8b0595c45a5e4bccbc22a20899dba2e377a0 Mon Sep 17 00:00:00 2001
+From: Howard Lin <howard-yh.lin@mediatek.com>
+Date: Fri, 6 Mar 2026 19:37:24 +0800
+Subject: [PATCH] tee-supplicant: add UFS rpmb support
+
+Add SCSI bsg support to process UFS rpmb application.
+
+The optee expects the 16-byte cid and uses it as input to the RPMB
+key. For UFS RPMB, build the device identifier string to obtain the
+16-byte cid with blake2b. The device identifier string format follows
+Linux upstream with manufacturer ID, spec version, product name, serial
+number, device Version, manufacture date.
+
+The RPMB region used in the suffix of the device identifier string is
+selected with the CONFIG_OPTEE_RPMB_UFS_REGION option. It must match
+the region that Linux uses for UFS RPMB.
+
+For provisioned devices:
+  The cid algorithm changes, so this change is for devices whose RPMB
+  key is not written. Supporting already provisioned devices would
+  need a fallback.
+
+Upstream-Status: Pending
+Signed-off-by: Howard Lin <howard-yh.lin@mediatek.com>
+---
+ tee-supplicant/CMakeLists.txt     |  13 +-
+ tee-supplicant/src/rpmb_ufs.c     | 706 ++++++++++++++++++++++++++++++
+ tee-supplicant/src/ufs_scsi_bsg.c | 227 ++++++++++
+ tee-supplicant/src/ufs_scsi_bsg.h | 284 ++++++++++++
+ 4 files changed, 1229 insertions(+), 1 deletion(-)
+ create mode 100644 tee-supplicant/src/rpmb_ufs.c
+ create mode 100644 tee-supplicant/src/ufs_scsi_bsg.c
+ create mode 100644 tee-supplicant/src/ufs_scsi_bsg.h
+
+diff --git a/tee-supplicant/CMakeLists.txt b/tee-supplicant/CMakeLists.txt
+index 57a3326..f966bb9 100644
+--- a/tee-supplicant/CMakeLists.txt
++++ b/tee-supplicant/CMakeLists.txt
+@@ -27,13 +27,19 @@ endif()
+ set (SRC
+ 	src/handle.c
+ 	src/hmac_sha2.c
+-	src/rpmb.c
+ 	src/sha2.c
+ 	src/tee_supp_fs.c
+ 	src/tee_supplicant.c
+ 	src/teec_ta_load.c
+ )
+ 
++if (CFG_MTK_RPMB_UFS)
++	set (SRC ${SRC} src/rpmb_ufs.c
++		src/ufs_scsi_bsg.c)
++else()
++	set (SRC ${SRC} src/rpmb.c)
++endif()
++
+ if (CFG_GP_SOCKETS)
+ 	set (SRC ${SRC} src/tee_socket.c)
+ endif()
+@@ -79,6 +85,11 @@ if (RPMB_EMU)
+ 		PRIVATE -DRPMB_EMU=1)
+ endif()
+ 
++if (CFG_MTK_RPMB_UFS_REG1)
++	target_compile_definitions (${PROJECT_NAME}
++		PRIVATE -DCFG_MTK_RPMB_UFS_REG1)
++endif()
++
+ if (CFG_TA_GPROF_SUPPORT)
+ 	target_compile_definitions (${PROJECT_NAME}
+ 		PRIVATE -DCFG_TA_GPROF_SUPPORT)
+diff --git a/tee-supplicant/src/rpmb_ufs.c b/tee-supplicant/src/rpmb_ufs.c
+new file mode 100644
+index 0000000..3d5deed
+--- /dev/null
++++ b/tee-supplicant/src/rpmb_ufs.c
+@@ -0,0 +1,706 @@
++/*
++ * Copyright (c) 2016, Linaro Limited
++ * All rights reserved.
++ *
++ * Copyright (c) 2026, MediaTek Inc.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright notice,
++ * this list of conditions and the following disclaimer.
++ *
++ * 2. Redistributions in binary form must reproduce the above copyright notice,
++ * this list of conditions and the following disclaimer in the documentation
++ * and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
++ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++ * POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include <fcntl.h>
++#include <linux/types.h>
++#include <netinet/in.h>
++#include <pthread.h>
++#include <rpmb.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <tee_client_api.h>
++#include <teec_trace.h>
++#include <tee_supplicant.h>
++#include <unistd.h>
++#include <errno.h>
++#include <malloc.h>
++#include <ufs_scsi_bsg.h>
++
++/*
++ * Request and response definitions must be in sync with the secure side
++ */
++
++/* Request */
++struct rpmb_req {
++	uint16_t cmd;
++#define RPMB_CMD_DATA_REQ      0x00
++#define RPMB_CMD_GET_DEV_INFO  0x01
++	uint16_t dev_id;
++	uint16_t block_count;
++	/* Optional data frames (rpmb_data_frame) follow */
++};
++#define RPMB_REQ_DATA(req) ((void *)((struct rpmb_req *)(req) + 1))
++
++#ifndef RPMB_SCSI_DEV
++#define RPMB_SCSI_DEV "0:0:0:49476"
++#endif
++#define RPMB_CID_SZ      16
++#define RPMB_MAX_RETRY   5
++#define RPMB_LBC_FILE "/sys/class/scsi_device/" RPMB_SCSI_DEV \
++	"/device/unit_descriptor/logical_block_count"
++
++#if defined(CFG_MTK_RPMB_UFS_REG1)
++#define RPMB_REGION	1
++#else
++#define RPMB_REGION	0
++#endif
++/* Response to device info request */
++struct rpmb_dev_info {
++	uint8_t cid[RPMB_CID_SZ];
++	uint8_t rpmb_size_mult;	/* EXT CSD-slice 168: RPMB Size */
++	uint8_t rel_wr_sec_c;	/* EXT CSD-slice 222: Reliable Write Sector */
++				/*                    Count */
++	uint8_t ret_code;
++#define RPMB_CMD_GET_DEV_INFO_RET_OK     0x00
++#define RPMB_CMD_GET_DEV_INFO_RET_ERROR  0x01
++};
++
++#define UFS_SPEC_VER		0x10
++#define UFS_MANF_DATE		0x12
++#define UFS_PRDCT_NAME		0x15
++#define UFS_SN			0x16
++#define UFS_MANF_ID		0x18
++#define UFS_DEV_VER		0x22
++#define UFS_RPMB_ID		1024
++#define QUERY_DESC_BUF_SIZE	(QUERY_DESC_MAX_SIZE + QUERY_DESC_HDR_SIZE)
++
++static pthread_mutex_t rpmb_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++static const uint64_t blake2b_iv[8] = {
++	0x6A09E667F3BCC908ULL, 0xBB67AE8584CAA73BULL,
++	0x3C6EF372FE94F82BULL, 0xA54FF53A5F1D36F1ULL,
++	0x510E527FADE682D1ULL, 0x9B05688C2B3E6C1FULL,
++	0x1F83D9ABFB41BD6BULL, 0x5BE0CD19137E2179ULL,
++};
++
++static const uint8_t blake2b_sigma[12][16] = {
++	{  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15 },
++	{ 14, 10,  4,  8,  9, 15, 13,  6,  1, 12,  0,  2, 11,  7,  5,  3 },
++	{ 11,  8, 12,  0,  5,  2, 15, 13, 10, 14,  3,  6,  7,  1,  9,  4 },
++	{  7,  9,  3,  1, 13, 12, 11, 14,  2,  6,  5, 10,  4,  0, 15,  8 },
++	{  9,  0,  5,  7,  2,  4, 10, 15, 14,  1, 11, 12,  6,  8,  3, 13 },
++	{  2, 12,  6, 10,  0, 11,  8,  3,  4, 13,  7,  5, 15, 14,  1,  9 },
++	{ 12,  5,  1, 15, 14, 13,  4, 10,  0,  7,  6,  3,  9,  2,  8, 11 },
++	{ 13, 11,  7, 14, 12,  1,  3,  9,  5,  0, 15,  4,  8,  6,  2, 10 },
++	{  6, 15, 14,  9, 11,  3,  0,  8, 12,  2, 13,  7,  1,  4, 10,  5 },
++	{ 10,  2,  8,  4,  7,  6,  1,  5, 15, 11,  9, 14,  3, 12, 13,  0 },
++	{  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15 },
++	{ 14, 10,  4,  8,  9, 15, 13,  6,  1, 12,  0,  2, 11,  7,  5,  3 },
++};
++
++static uint64_t rotr64(uint64_t x, unsigned int n)
++{
++	return (x >> n) | (x << (64 - n));
++}
++
++#define B2B_G(a, b, c, d, x, y) do {				\
++	v[a] += v[b] + (x); v[d] = rotr64(v[d] ^ v[a], 32);	\
++	v[c] += v[d];       v[b] = rotr64(v[b] ^ v[c], 24);	\
++	v[a] += v[b] + (y); v[d] = rotr64(v[d] ^ v[a], 16);	\
++	v[c] += v[d];       v[b] = rotr64(v[b] ^ v[c], 63);	\
++} while (0)
++
++static void blake2b_com(uint64_t h[8], const uint8_t *blk, uint64_t t, bool last)
++{
++	uint64_t v[16], m[16];
++	int i, j;
++
++	for (i = 0; i < 16; i++) {
++		m[i] = 0;
++		for (j = 7; j >= 0; j--)
++			m[i] = m[i] << 8 | blk[i * 8 + j];
++	}
++	for (i = 0; i < 8; i++) {
++		v[i] = h[i];
++		v[i + 8] = blake2b_iv[i];
++	}
++
++	v[12] ^= t;
++	if (last)
++		v[14] = ~v[14];
++	for (i = 0; i < 12; i++) {
++		const uint8_t *s = blake2b_sigma[i];
++		B2B_G(0, 4,  8, 12, m[s[0]],  m[s[1]]);
++		B2B_G(1, 5,  9, 13, m[s[2]],  m[s[3]]);
++		B2B_G(2, 6, 10, 14, m[s[4]],  m[s[5]]);
++		B2B_G(3, 7, 11, 15, m[s[6]],  m[s[7]]);
++		B2B_G(0, 5, 10, 15, m[s[8]],  m[s[9]]);
++		B2B_G(1, 6, 11, 12, m[s[10]], m[s[11]]);
++		B2B_G(2, 7,  8, 13, m[s[12]], m[s[13]]);
++		B2B_G(3, 4,  9, 14, m[s[14]], m[s[15]]);
++	}
++	for (i = 0; i < 8; i++)
++		h[i] ^= v[i] ^ v[i + 8];
++}
++
++static void blake2b_id(uint8_t *out, size_t outlen, const uint8_t *in,
++			size_t inlen)
++{
++	uint8_t blk[128] = {0};
++	uint64_t h[8];
++	uint64_t t = 0;
++	size_t i;
++
++	memcpy(h, blake2b_iv, sizeof(h));
++	h[0] ^= 0x01010000 | outlen;
++	while (inlen > sizeof(blk)) {
++		t += sizeof(blk);
++		blake2b_com(h, in, t, false);
++		in += sizeof(blk);
++		inlen -= sizeof(blk);
++	}
++	memcpy(blk, in, inlen);
++	t += inlen;
++	blake2b_com(h, blk, t, true);
++	for (i = 0; i < outlen; i++)
++		out[i] = (uint8_t)(h[i / 8] >> (8 * (i % 8)));
++}
++
++static uint16_t be16(const uint8_t *n)
++{
++	return (uint16_t)(n[0] << 8 | n[1]);
++}
++
++static void desc_ascii(const uint8_t *desc, char *out)
++{
++	const uint8_t *p = desc + QUERY_DESC_HDR_SIZE;
++	const uint8_t *end = desc + QUERY_DESC_BUF_SIZE;
++	int inlen = desc[0] - QUERY_DESC_HDR_SIZE;
++	int outlen = (desc[0] - QUERY_DESC_HDR_SIZE) / 2;
++	int n = 0;
++	int size;
++	uint32_t u;
++
++	while (inlen > 0 && outlen > 0 && p + 2 <= end) {
++		u = be16(p);
++		if (!u)
++			break;
++		p += 2;
++		inlen--;
++		if (u <= 0x7f) {
++			out[n++] = (u >= 0x20 && u <= 0x7e) ? (char)u : ' ';
++			outlen--;
++			continue;
++		}
++		if ((u & 0xf800) == 0xd800) {
++			if (u & 0x0400)
++				continue;
++			if (inlen <= 0 || p + 2 > end)
++				break;
++			if ((be16(p) & 0xfc00) != 0xdc00)
++				continue;
++			p += 2;
++			inlen--;
++			size = 4;
++		} else {
++			size = u < 0x800 ? 2 : 3;
++		}
++		if (size > outlen)
++			continue;
++		memset(out + n, ' ', size);
++		n += size;
++		outlen -= size;
++	}
++	out[n] = '\0';
++}
++
++/* Open and/or return file descriptor to RPMB partition of device dev_id */
++static int ufs_rpmb_fd(uint16_t dev_id)
++{
++	static int id;
++	static int fd = -1;
++	char path[PATH_MAX] = { 0 };
++	int res;
++
++	DMSG("Device id %u", dev_id);
++	if (fd < 0) {
++		res = snprintf(path, sizeof(path), "/dev/bsg/%s", RPMB_SCSI_DEV);
++		if (res < 0 || res >= (int)sizeof(path)) {
++			EMSG("make path fail res %d\n", res);
++			return -1;
++		}
++
++		fd = open(path, O_RDWR | O_SYNC);
++		if (fd < 0) {
++			EMSG("Could not open %s (errno %d)", path, errno);
++			return -1;
++		}
++		id = dev_id;
++	}
++	if (id != dev_id) {
++		EMSG("Only one device is supported");
++		return -1;
++	}
++	return fd;
++}
++
++static uint32_t read_rel_sectors(uint16_t dev_id, uint8_t *rel_sectors)
++{
++	(void)dev_id;
++	*rel_sectors = 1;
++	return TEEC_SUCCESS;
++}
++
++static uint32_t read_rpmb_size(uint16_t dev_id, uint8_t *rpmb_size)
++{
++	TEEC_Result res;
++	char path[128];
++	char buf[24] = {0};
++	int st;
++	int fd;
++	int len;
++
++	DMSG("Device id %u", dev_id);
++	len = snprintf(path, sizeof(path), RPMB_LBC_FILE);
++	if (len < 0 || len >= (int)sizeof(path)) {
++		EMSG("make path fail res %d\n", len);
++		return TEEC_ERROR_GENERIC;
++	}
++	fd = open(path, O_RDONLY);
++	if (fd < 0) {
++		EMSG("Could not open %s (errno %d)", path, errno);
++		return TEEC_ERROR_ITEM_NOT_FOUND;
++	}
++
++	st = read(fd, buf, 24);
++	if (st < 0) {
++		EMSG("Read rpmb size error (errno %d)", errno);
++		res = TEEC_ERROR_NO_DATA;
++		goto err;
++	}
++
++	*rpmb_size = (uint8_t)(strtoll(buf, NULL, 16) >> 10);
++	res = TEEC_SUCCESS;
++err:
++	close(fd);
++	return res;
++}
++
++static int ufs_rpmb_id(const uint8_t *dev, const uint8_t *model,
++			const uint8_t *sn, char *out, size_t out_sz)
++{
++	char mod[QUERY_DESC_MAX_SIZE / 2 + 1];
++	char snum[QUERY_DESC_MAX_SIZE * 2 + 1];
++	unsigned int sn_len = 0;
++	unsigned int i;
++	int len;
++
++	if (model[0] > QUERY_DESC_HDR_SIZE)
++		desc_ascii(model, mod);
++	else
++		strcpy(mod, "(null)");
++
++	/* Keep it so that matches Linux; not use the payload length */
++	if (sn[0] > QUERY_DESC_HDR_SIZE)
++		sn_len = sn[0];
++
++	for (i = 0; i < sn_len; i++)
++		sprintf(snum + 2 * i, "%02x", sn[QUERY_DESC_HDR_SIZE + i]);
++	snum[sn_len * 2] = '\0';
++
++	len = snprintf(out, out_sz, "%04X-%04X-%s-%s-%04X-%04X-R%d",
++		       be16(dev + UFS_MANF_ID),
++		       be16(dev + UFS_SPEC_VER), mod, snum,
++		       be16(dev + UFS_DEV_VER),
++		       be16(dev + UFS_MANF_DATE), RPMB_REGION);
++
++	if (len < 0 || (size_t)len >= out_sz)
++		return -1;
++	return len;
++}
++
++
++
++static int read_desc_id(int fd, uint8_t idn, uint8_t index, uint8_t *buf)
++{
++	struct ufs_bsg_request req;
++	struct ufs_bsg_reply rsp;
++
++	memset(&req, 0, sizeof(req));
++	memset(&rsp, 0, sizeof(rsp));
++	memset(buf, 0, QUERY_DESC_BUF_SIZE);
++	return ufs_do_desc(fd, idn, &req, &rsp, UPIU_QUERY_OPCODE_READ_DESC,
++			   index, QUERY_DESC_MAX_SIZE, buf);
++}
++
++static TEEC_Result read_cid(uint8_t *cid)
++{
++	TEEC_Result res = TEEC_ERROR_GENERIC;
++	uint8_t dev[QUERY_DESC_BUF_SIZE];
++	uint8_t model[QUERY_DESC_BUF_SIZE];
++	uint8_t sn[QUERY_DESC_BUF_SIZE];
++	char id[UFS_RPMB_ID];
++	int len;
++	int fd;
++
++	fd = open("/dev/bsg/ufs-bsg0", O_RDONLY);
++	if (fd < 0)
++		goto out;
++
++	if (read_desc_id(fd, QUERY_DESC_IDN_DEVICE, 0, dev) ||
++	    read_desc_id(fd, QUERY_DESC_IDN_STRING, dev[UFS_PRDCT_NAME], model) ||
++	    read_desc_id(fd, QUERY_DESC_IDN_STRING, dev[UFS_SN], sn))
++		goto out;
++
++	len = ufs_rpmb_id(dev, model, sn, id, sizeof(id));
++	if (len < 0)
++		goto out;
++
++	blake2b_id(cid, RPMB_CID_SZ, (const uint8_t *)id, len);
++
++	res = TEEC_SUCCESS;
++out:
++	if (fd >= 0)
++		close(fd);
++	if (res)
++		EMSG("read cid fail!");
++	return res;
++}
++
++static int rpmb_check_response(struct rpmb_data_frame *s, uint16_t expected)
++{
++	int ret = 0;
++	uint32_t wc_expired = 0;
++
++	if (be16toh(s->req_resp) != expected) {
++		EMSG("RPMB wrong response %x!",
++			be16toh(s->req_resp));
++		return -1;
++	}
++
++	ret = be16toh(s->result);
++	if (ret) {
++		wc_expired = ret & RPMB_RESULT_ERROR_CNT_EXPIRED;
++		EMSG("%s\n", wc_expired ? "Write counter has expired" : "");
++	}
++
++	return ret;
++}
++
++static int rpmb_read_counter(int fd, struct rpmb_data_frame *req_frm,
++			      size_t req_nfrm, struct rpmb_data_frame *rsp_frm,
++			      size_t rsp_nfrm)
++{
++	int ret = -1;
++	int retry = 0;
++
++
++	if (!req_frm || !req_nfrm || !rsp_frm || !rsp_nfrm) {
++		EMSG("Wrong rpmb parameters!");
++		goto out;
++	}
++
++	/* write counter read request */
++	for (retry = 0; retry < RPMB_MAX_RETRY; retry++) {
++		ret = scsi_security_out(fd, req_frm, req_nfrm);
++
++		if (!ret)
++			break;
++		if (retry < RPMB_MAX_RETRY - 1)
++			EMSG("SO failed %d", retry);
++		else
++			EMSG("SO 1st RPMB cmd failed %s%d",__func__,__LINE__);
++	}
++
++	/* result read response */
++	for (retry = 0; retry < RPMB_MAX_RETRY; retry++) {
++		ret = scsi_security_in(fd, rsp_frm, rsp_nfrm);
++
++		if (!ret)
++			break;
++		if (retry < RPMB_MAX_RETRY - 1)
++			EMSG("SI failed %d", retry);
++		else
++			EMSG("SI RPMB cmd failed %s%d",__func__,__LINE__);
++	}
++
++	/* check the result */
++	ret = rpmb_check_response(rsp_frm, RPMB_MSG_TYPE_RESP_WRITE_COUNTER_VAL_READ);
++out:
++	return ret;
++}
++
++static uint32_t rpmb_data_read(int fd, struct rpmb_data_frame *req_frm,
++			      size_t req_nfrm, struct rpmb_data_frame *rsp_frm,
++			      size_t rsp_nfrm)
++{
++	int ret = -1;
++	int retry = 0;
++
++	if (!req_frm || !req_nfrm || !rsp_frm || !rsp_nfrm) {
++		EMSG("Wrong rpmb parameters!");
++		goto out;
++	}
++
++	/*  data read request */
++	for (retry = 0; retry < RPMB_MAX_RETRY; retry++) {
++		ret = scsi_security_out(fd, req_frm, req_nfrm);
++
++		if (!ret)
++			break;
++		if (retry < RPMB_MAX_RETRY - 1)
++			EMSG("SO failed %d", retry);
++		else
++			EMSG("SO 1st RPMB cmd failed %s%d",__func__,__LINE__);
++	}
++
++	/* result read response */
++	for (retry = 0; retry < RPMB_MAX_RETRY; retry++) {
++		ret = scsi_security_in(fd, rsp_frm, rsp_nfrm);
++		if (!ret)
++			break;
++		if (retry < RPMB_MAX_RETRY - 1)
++			EMSG("SO failed %d", retry);
++		else
++			EMSG("SO 2nd RPMB cmd failed %s%d",__func__,__LINE__);
++	}
++
++	/* check the result */
++	ret = rpmb_check_response(rsp_frm, RPMB_MSG_TYPE_RESP_AUTH_DATA_READ);
++
++out:
++	return ret;
++}
++
++static uint32_t rpmb_data_write(int fd, struct rpmb_data_frame *req_frm,
++			      size_t req_nfrm, struct rpmb_data_frame *rsp_frm,
++			      size_t rsp_nfrm)
++{
++	int ret = -1;
++	int retry = 0;
++
++	if (!req_frm || !req_nfrm || !rsp_frm || !rsp_nfrm) {
++		EMSG("Wrong rpmb parameters!");
++		goto out;
++	}
++
++	/* data write requset */
++	for (retry = 0; retry < RPMB_MAX_RETRY; retry++) {
++		ret = scsi_security_out(fd, req_frm, req_nfrm);
++		if (!ret)
++			break;
++		if (retry < RPMB_MAX_RETRY - 1)
++			EMSG("SO failed %d", retry);
++		else
++			EMSG("SO 1st RPMB cmd failed %s%d",__func__,__LINE__);
++	}
++
++	memset(req_frm, 0, sizeof(struct rpmb_data_frame));
++	/* result read request */
++	req_frm->req_resp = htons(RPMB_MSG_TYPE_REQ_RESULT_READ);
++	for (retry = 0; retry < RPMB_MAX_RETRY; retry++) {
++		ret = scsi_security_out(fd, &req_frm[0], 1);
++		if (!ret)
++			break;
++		if (retry < RPMB_MAX_RETRY - 1)
++			EMSG("SO failed %d", retry);
++		else
++			EMSG("SO 2nd RPMB cmd failed %s%d",__func__,__LINE__);
++	}
++
++	/* result read response */
++	for (retry = 0; retry < RPMB_MAX_RETRY; retry++) {
++		ret = scsi_security_in(fd, rsp_frm, rsp_nfrm);
++		if (!ret)
++			break;
++		if (retry < RPMB_MAX_RETRY - 1)
++			EMSG("SO failed %d", retry);
++		else
++			EMSG("SI RPMB cmd failed");
++	}
++
++	/* check the result */
++	ret = rpmb_check_response(rsp_frm, RPMB_MSG_TYPE_RESP_AUTH_DATA_WRITE);
++
++out:
++	return ret;
++}
++
++static uint32_t rpmb_data_req(int fd, struct rpmb_data_frame *req_frm,
++			      size_t req_nfrm, struct rpmb_data_frame *rsp_frm,
++			      size_t rsp_nfrm)
++{
++	int ret = 0;
++	uint32_t i = 0;
++	uint16_t req_resp = be16toh(req_frm->req_resp);
++	struct rpmb_data_frame *align_req = NULL;
++	struct rpmb_data_frame *align_rsp = NULL;
++
++	for (i = 1; i < req_nfrm; i++) {
++		if (req_frm[i].req_resp != req_resp) {
++			EMSG("All request frames shall be of the same type");
++			return TEEC_ERROR_BAD_PARAMETERS;
++		}
++	}
++
++	align_req = memalign(64, req_nfrm * sizeof(struct rpmb_data_frame));
++	if (!align_req)
++		return TEEC_ERROR_OUT_OF_MEMORY;
++
++	align_rsp = memalign(64, rsp_nfrm * sizeof(struct rpmb_data_frame));
++	if (!align_rsp) {
++		free(align_req);
++		return TEEC_ERROR_OUT_OF_MEMORY;
++	}
++
++	memcpy(align_req, req_frm, req_nfrm * sizeof(struct rpmb_data_frame));
++	memcpy(align_rsp, rsp_frm, rsp_nfrm * sizeof(struct rpmb_data_frame));
++
++	DMSG("Req: %zu frame(s) of type 0x%04x", req_nfrm, req_resp);
++	DMSG("Rsp: %zu frame(s)", rsp_nfrm);
++
++	switch(req_resp) {
++	case RPMB_MSG_TYPE_REQ_AUTH_KEY_PROGRAM:
++	case RPMB_MSG_TYPE_REQ_AUTH_DATA_WRITE:
++		ret = rpmb_data_write(fd, align_req, req_nfrm, align_rsp, rsp_nfrm);
++		memcpy(rsp_frm, align_rsp, rsp_nfrm * sizeof(struct rpmb_data_frame));
++		if (ret) {
++			EMSG("RPMB Write data fail!");
++			ret = TEEC_ERROR_GENERIC;
++		}
++		break;
++
++	case RPMB_MSG_TYPE_REQ_WRITE_COUNTER_VAL_READ:
++		ret = rpmb_read_counter(fd, align_req, req_nfrm, align_rsp, rsp_nfrm);
++		memcpy(rsp_frm, align_rsp, rsp_nfrm * sizeof(struct rpmb_data_frame));
++		if (ret) {
++			EMSG("RPMB read write counter fail!");
++			ret = TEEC_ERROR_ITEM_NOT_FOUND;
++		}
++		break;
++
++	case RPMB_MSG_TYPE_REQ_AUTH_DATA_READ:
++		ret = rpmb_data_read(fd, align_req, req_nfrm, align_rsp, rsp_nfrm);
++		memcpy(rsp_frm, align_rsp, rsp_nfrm * sizeof(struct rpmb_data_frame));
++		if (ret) {
++			EMSG("RPMB read data fail!");
++			ret = TEEC_ERROR_GENERIC;
++		}
++		break;
++
++	default:
++		EMSG("Unsupported message type %d", req_resp);
++		ret = TEEC_ERROR_GENERIC;
++	}
++
++	free(align_req);
++	free(align_rsp);
++	if ((unsigned int)ret == TEEC_ERROR_ITEM_NOT_FOUND)
++		return TEEC_SUCCESS;
++	else if (ret)
++		return TEEC_ERROR_GENERIC;
++
++	return TEEC_SUCCESS;
++}
++
++static uint32_t rpmb_get_dev_info(uint16_t dev_id, struct rpmb_dev_info *info)
++{
++	uint32_t res = 0;
++
++	memset(info->cid, 0, RPMB_CID_SZ);
++	res = read_cid(info->cid);
++	if (res != TEEC_SUCCESS)
++		return res;
++
++	res = read_rel_sectors(dev_id, &info->rel_wr_sec_c);
++	if (res != TEEC_SUCCESS)
++		goto err;
++
++	res = read_rpmb_size(dev_id, &info->rpmb_size_mult);
++	if (res != TEEC_SUCCESS)
++		goto err;
++
++	info->ret_code = RPMB_CMD_GET_DEV_INFO_RET_OK;
++err:
++	return res;
++}
++
++
++/*
++ * req is one struct rpmb_req followed by one or more struct rpmb_data_frame
++ * rsp is either one struct rpmb_dev_info or one or more struct rpmb_data_frame
++ */
++static uint32_t rpmb_process_request_unlocked(void *req, size_t req_size,
++					      void *rsp, size_t rsp_size)
++{
++	struct rpmb_req *sreq = req;
++	size_t req_nfrm = 0;
++	size_t rsp_nfrm = 0;
++	uint32_t res = 0;
++	int fd = 0;
++
++	if (req_size < sizeof(*sreq))
++		return TEEC_ERROR_BAD_PARAMETERS;
++
++	switch (sreq->cmd) {
++	case RPMB_CMD_DATA_REQ:
++		req_nfrm = (req_size - sizeof(struct rpmb_req)) / 512;
++		rsp_nfrm = rsp_size / 512;
++		fd = ufs_rpmb_fd(sreq->dev_id);
++		if (fd < 0)
++			return TEEC_ERROR_BAD_PARAMETERS;
++		res = rpmb_data_req(fd, RPMB_REQ_DATA(req), req_nfrm, rsp,
++				    rsp_nfrm);
++		break;
++
++	case RPMB_CMD_GET_DEV_INFO:
++		if (req_size != sizeof(struct rpmb_req) ||
++		    rsp_size != sizeof(struct rpmb_dev_info)) {
++			EMSG("Invalid req/rsp size");
++			return TEEC_ERROR_BAD_PARAMETERS;
++		}
++		res = rpmb_get_dev_info(sreq->dev_id, (struct rpmb_dev_info *)rsp);
++		break;
++
++	default:
++		EMSG("Unsupported RPMB command: %d", sreq->cmd);
++		res = TEEC_ERROR_BAD_PARAMETERS;
++		break;
++	}
++
++	return res;
++}
++
++
++uint32_t rpmb_process_request(void *req, size_t req_size, void *rsp,
++			      size_t rsp_size)
++{
++	uint32_t res = 0;
++
++	tee_supp_mutex_lock(&rpmb_mutex);
++	res = rpmb_process_request_unlocked(req, req_size, rsp, rsp_size);
++	tee_supp_mutex_unlock(&rpmb_mutex);
++
++	return res;
++}
+diff --git a/tee-supplicant/src/ufs_scsi_bsg.c b/tee-supplicant/src/ufs_scsi_bsg.c
+new file mode 100644
+index 0000000..6efa26d
+--- /dev/null
++++ b/tee-supplicant/src/ufs_scsi_bsg.c
+@@ -0,0 +1,227 @@
++// SPDX-License-Identifier: BSD-2-Clause
++/*
++ * Copyright (C) 2026 MediaTek Inc.
++ */
++
++#include <stdlib.h>
++#include <unistd.h>
++#include <stdarg.h>
++#include <errno.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <sys/ioctl.h>
++#include <teec_trace.h>
++#include <endian.h>
++#include <ufs_scsi_bsg.h>
++
++static int send_scsi_cmd(int fd, uint8_t *cdb, void *buf,
++		uint8_t cmd_len, uint32_t byte_cnt, int dir);
++/**
++ * send_scsi_cmd - Utility function for SCSI command sending
++ * @fd: bsg driver file descriptor
++ * @cdb: pointer to SCSI cmd cdb buffer
++ * @buf: pointer to the SCSI cmd data buffer
++ * @cmd_len: SCSI command length
++ * @byte_cnt: SCSI data length
++ * @dir: The cmd direction
++ *
++ **/
++static int send_scsi_cmd(int fd, uint8_t *cdb, void *buf, uint8_t cmd_len,
++		uint32_t byte_cnt, int dir)
++{
++	int ret;
++	void *sg_struct;
++	struct sg_io_v4 io_hdr_v4 = { 0 };
++	uint8_t sense_buffer[SCSI_SENSE_BUFFERSIZE] = { 0 };
++
++	if ((byte_cnt && buf == NULL) || cdb == NULL)
++		return -EINVAL;
++
++	/* generic SG (SCSI generic) v4 */
++	io_hdr_v4.guard = 'Q';
++	io_hdr_v4.protocol = BSG_PROTOCOL_SCSI;
++	io_hdr_v4.subprotocol = BSG_SUB_PROTOCOL_SCSI_CMD;
++	io_hdr_v4.response = (uintptr_t)sense_buffer;
++	io_hdr_v4.max_response_len = SCSI_SENSE_BUFFERSIZE;
++	io_hdr_v4.request_len = cmd_len;
++	if (dir == SG_DXFER_FROM_DEV) {
++		io_hdr_v4.din_xfer_len = (intptr_t)byte_cnt;
++		io_hdr_v4.din_xferp = (uintptr_t)buf;
++	} else {
++		io_hdr_v4.dout_xfer_len = (intptr_t)byte_cnt;
++		io_hdr_v4.dout_xferp = (uintptr_t)buf;
++	}
++	io_hdr_v4.request = (uintptr_t)cdb;
++	sg_struct = &io_hdr_v4;
++
++	while (((ret = ioctl(fd, SG_IO, sg_struct)) < 0) &&
++		((errno == EINTR) || (errno == EAGAIN)));
++
++	if (io_hdr_v4.info != 0) {
++		EMSG("Command fail with status %x , asc 0x%02x, ascq 0x%02x",
++				io_hdr_v4.info,
++				sense_buffer[12],
++				sense_buffer[13]);
++		ret = -EINVAL;
++	}
++
++	return ret;
++}
++
++static void prepare_upiu(struct ufs_bsg_request *bsg_req,
++			uint8_t query_req_func, uint16_t data_len,
++			enum query_opcode opcode, uint8_t idn, uint8_t index, uint8_t sel)
++{
++	bsg_req->msgcode = UPIU_TRANSACTION_QUERY_REQ;
++
++	/* Fill UPIU header */
++	bsg_req->upiu_req.header.dword_0 =
++		UPIU_HEADER_DWORD(UPIU_TRANSACTION_QUERY_REQ, 0, 0, 0);
++	bsg_req->upiu_req.header.dword_1 =
++		UPIU_HEADER_DWORD(0, query_req_func, 0, 0);
++	bsg_req->upiu_req.header.dword_2 =
++		UPIU_HEADER_DWORD(0, 0, data_len >> 8, (uint8_t)data_len);
++
++	/* Fill Transaction Specific Fields */
++	bsg_req->upiu_req.qr.opcode = (uint8_t)opcode;
++	bsg_req->upiu_req.qr.idn = idn;
++	bsg_req->upiu_req.qr.index = index;
++	bsg_req->upiu_req.qr.selector = sel;
++	bsg_req->upiu_req.qr.length = htobe16(data_len);
++}
++
++
++static int send_bsg_scsi_trs(int fd, struct ufs_bsg_request *request_buff,
++		struct ufs_bsg_reply *reply_buff, uint32_t req_buf_len,
++		uint32_t reply_buf_len, uint8_t *data_buf)
++{
++	int ret;
++	struct sg_io_v4 io_hdr_v4 = { 0 };
++
++	if (request_buff == NULL || reply_buff == NULL) {
++		return -EINVAL;
++	}
++
++	if (req_buf_len != 0 || reply_buf_len != 0) {
++		if (data_buf == NULL) {
++			return -EINVAL;
++		}
++	}
++
++	io_hdr_v4.guard = 'Q';
++	io_hdr_v4.protocol = BSG_PROTOCOL_SCSI;
++	io_hdr_v4.subprotocol = BSG_SUB_PROTOCOL_SCSI_TRANSPORT;
++	io_hdr_v4.response = (uint64_t)(uintptr_t)reply_buff;
++	io_hdr_v4.max_response_len = sizeof(struct ufs_bsg_reply);
++	io_hdr_v4.request_len = sizeof(struct ufs_bsg_request);
++	io_hdr_v4.request = (uint64_t)(uintptr_t)request_buff;
++
++	if (req_buf_len > 0) {
++		/* write descriptor */
++		io_hdr_v4.dout_xferp = (uint64_t)(uintptr_t)data_buf;
++		io_hdr_v4.dout_xfer_len = req_buf_len;
++	} else if (reply_buf_len > 0) {
++		/* read descriptor */
++		io_hdr_v4.din_xferp = (uint64_t)(uintptr_t)data_buf;
++		io_hdr_v4.din_xfer_len = reply_buf_len;
++	}
++
++	while (((ret = ioctl(fd, SG_IO, &io_hdr_v4)) < 0) &&
++		((errno == EINTR) || (errno == EAGAIN)));
++
++	if (io_hdr_v4.info != 0) {
++		EMSG("Command fail with status %x ", io_hdr_v4.info);
++		ret = -EINVAL;
++	}
++
++	return ret;
++}
++
++int scsi_security_in(int fd, struct rpmb_data_frame *frame,
++		unsigned int cnt)
++{
++	int ret;
++	uint32_t trans_len = cnt * sizeof(struct rpmb_data_frame);
++	unsigned char sec_in_cmd[UFS_CDM_SIZE] = {
++			SECURITY_PROTOCOL_IN, SECURITY_PROTOCOL,
++			0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
++
++	if (fd < 0 || frame == NULL || cnt <= 0)
++		return -1;
++
++	sec_in_cmd[2] = (SECURITY_PROTOCOL_SPECIFIC >> 8) & 0xFF;
++	sec_in_cmd[3] = SECURITY_PROTOCOL_SPECIFIC & 0xFF;
++	sec_in_cmd[6] = (trans_len >> 24) & 0xFF;
++	sec_in_cmd[7] = (trans_len >> 16) & 0xFF;
++	sec_in_cmd[8] = (trans_len >> 8) & 0xFF;
++	sec_in_cmd[9] = trans_len & 0xFF;
++
++	ret = send_scsi_cmd(fd, sec_in_cmd, frame, UFS_CDM_SIZE,
++		trans_len, SG_DXFER_FROM_DEV);
++
++	return ret;
++}
++
++int scsi_security_out(int fd, struct rpmb_data_frame *frame_in,
++			unsigned int cnt)
++{
++	int ret;
++	uint32_t trans_len = cnt * sizeof(struct rpmb_data_frame);
++	unsigned char sec_out_cmd[UFS_CDM_SIZE] = {
++			SECURITY_PROTOCOL_OUT, SECURITY_PROTOCOL,
++			0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
++
++	if (fd < 0 || frame_in == NULL || cnt <= 0)
++		return -1;
++
++	sec_out_cmd[2] = (SECURITY_PROTOCOL_SPECIFIC >> 8) & 0xFF;
++	sec_out_cmd[3] = SECURITY_PROTOCOL_SPECIFIC & 0xFF;
++	sec_out_cmd[6] = (trans_len >> 24) & 0xFF;
++	sec_out_cmd[7] = (trans_len >> 16) & 0xFF;
++	sec_out_cmd[8] = (trans_len >> 8) & 0xFF;
++	sec_out_cmd[9] = trans_len & 0xFF;
++
++	ret = send_scsi_cmd(fd, sec_out_cmd, frame_in, UFS_CDM_SIZE,
++		trans_len, SG_DXFER_TO_DEV);
++
++	return ret;
++}
++
++int ufs_do_desc(int fd, enum desc_idn desc_id, struct ufs_bsg_request *req,
++		struct ufs_bsg_reply *rsp, enum query_opcode opcode,
++		uint8_t index, uint16_t buf_len, uint8_t *data_buf)
++{
++	int ret = 0;
++	uint16_t req_len,rsp_len;
++	uint8_t sel = 0, res_code;
++
++	switch(opcode) {
++	case UPIU_QUERY_OPCODE_READ_DESC:
++		req_len = 0;
++		rsp_len = buf_len;
++		prepare_upiu(req, UPIU_QUERY_FUNC_STANDARD_READ_REQUEST, buf_len,
++			opcode, desc_id, index, sel);
++		break;
++	case UPIU_QUERY_OPCODE_WRITE_DESC:
++		req_len = buf_len;
++		rsp_len = 0;
++		prepare_upiu(req, UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST, buf_len,
++			opcode, desc_id, index, sel);
++		break;
++	default:
++		ret = -1;
++		goto out;
++	}
++
++	ret = send_bsg_scsi_trs(fd, req, rsp, req_len, rsp_len, data_buf);
++	if (ret) {
++		EMSG("Send BSG failed");
++		goto out;
++	}
++
++	res_code = (be32toh(rsp->upiu_rsp.header.dword_1) >> 8) & 0xff;
++	if (res_code)
++		ret = -1;
++out:
++	return ret;
++}
+diff --git a/tee-supplicant/src/ufs_scsi_bsg.h b/tee-supplicant/src/ufs_scsi_bsg.h
+new file mode 100644
+index 0000000..9ad2676
+--- /dev/null
++++ b/tee-supplicant/src/ufs_scsi_bsg.h
+@@ -0,0 +1,284 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Copyright (c) 2026, MediaTek Inc.
++ *
++ * Structures and definitions derived from Linux kernel UAPI headers:
++ * - include/uapi/linux/bsg.h
++ * - include/uapi/scsi/scsi_bsg_ufs.h
++ * The Linux-syscall-note exception permits inclusion in BSD-License user-space.
++ */
++
++#ifndef UFS_SCSI_BSG_H_
++#define UFS_SCSI_BSG_H_
++
++#include <stdint.h>
++#include <linux/types.h>
++
++/*
++ * 	SCSI opcodes
++ */
++#define SECURITY_PROTOCOL_IN	0xa2
++#define SECURITY_PROTOCOL_OUT	0xb5
++#define UFS_CDM_SIZE		12
++#define SECURITY_PROTOCOL		0xEC
++#if defined(CFG_MTK_RPMB_UFS_REG1)
++#define SECURITY_PROTOCOL_SPECIFIC	0x0101
++#else
++#define SECURITY_PROTOCOL_SPECIFIC	0x1
++#endif
++#define SG_DXFER_NONE (-1)      /* e.g. a SCSI Test Unit Ready command */
++#define SG_DXFER_TO_DEV (-2)    /* e.g. a SCSI WRITE command */
++#define SG_DXFER_FROM_DEV (-3)  /* e.g. a SCSI READ command */
++
++#define SCSI_SENSE_BUFFERSIZE			18
++
++#define BSG_PROTOCOL_SCSI				0
++#define BSG_SUB_PROTOCOL_SCSI_CMD		0
++#define BSG_SUB_PROTOCOL_SCSI_TMF		1
++#define BSG_SUB_PROTOCOL_SCSI_TRANSPORT 2
++
++#define SG_IO 0x2285
++
++#define SEC_SPEC_OFFSET					2
++#define SEC_TRANS_LEN_OFFSET			6
++
++#define QUERY_DESC_MAX_SIZE				255
++#define QUERY_DESC_DEVICE_MAX_SIZE		0x40
++#define QUERY_DESC_STRING_MAX_SIZE		0xFE
++#define QUERY_DESC_HDR_SIZE				2
++
++#define DEVICE_DESC_PARAM_MANF_DATE		0x12
++#define DEVICE_DESC_PARAM_PRDCT_NAME	0x15
++#define DEVICE_DESC_PARAM_SN			0x16
++#define DEVICE_DESC_PARAM_MANF_ID		0x18
++
++/*
++ * This file intended to be included by both kernel and user space
++ */
++
++#define UFS_CDB_SIZE					16
++#define UPIU_TRANSACTION_UIC_CMD 		0x1F
++/* uic commands are 4DW long, per UFSHCI V2.1 paragraph 5.6.1 */
++#define UIC_CMD_SIZE (sizeof(uint32_t) * 4)
++
++#define UPIU_HEADER_DWORD(byte3, byte2, byte1, byte0)\
++			htobe32((byte3 << 24) | (byte2 << 16) |\
++			 (byte1 << 8) | (byte0))
++
++/*
++ * This structure is shared with OP-TEE and the MMC ioctl layer.
++ * It is the "data frame for RPMB access" defined by JEDEC, minus the
++ * start and stop bits.
++ */
++struct rpmb_data_frame {
++	uint8_t stuff[196];
++	uint8_t key_mac[32];
++	uint8_t data[256];
++	uint8_t nonce[16];
++	uint32_t write_counter;
++	uint16_t addr;
++	uint16_t block_count;
++	uint16_t result;
++#define RPMB_RESULT_OK				0x00
++#define RPMB_RESULT_GENERAL_FAILURE		0x01
++#define RPMB_RESULT_AUTH_FAILURE		0x02
++#define RPMB_RESULT_ERROR_COUNTER		0x03
++#define RPMB_RESULT_ADDRESS_FAILURE		0x04
++#define RPMB_RESULT_ERROR_WRITE			0x05
++#define RPMB_RESULT_ERROR_READ			0x06
++#define RPMB_RESULT_AUTH_KEY_NOT_PROGRAMMED	0x07
++#define RPMB_RESULT_ERROR_MASK			0x07
++#define RPMB_RESULT_ERROR_CNT_EXPIRED		0x80
++	uint16_t req_resp;
++#define RPMB_MSG_TYPE_REQ_AUTH_KEY_PROGRAM		0x0001
++#define RPMB_MSG_TYPE_REQ_WRITE_COUNTER_VAL_READ	0x0002
++#define RPMB_MSG_TYPE_REQ_AUTH_DATA_WRITE		0x0003
++#define RPMB_MSG_TYPE_REQ_AUTH_DATA_READ		0x0004
++#define RPMB_MSG_TYPE_REQ_RESULT_READ			0x0005
++#define RPMB_MSG_TYPE_RESP_AUTH_KEY_PROGRAM		0x0100
++#define RPMB_MSG_TYPE_RESP_WRITE_COUNTER_VAL_READ	0x0200
++#define RPMB_MSG_TYPE_RESP_AUTH_DATA_WRITE		0x0300
++#define RPMB_MSG_TYPE_RESP_AUTH_DATA_READ		0x0400
++};
++
++struct sg_io_v4 {
++	int32_t guard;		/* [i] 'Q' to differentiate from v3 */
++	uint32_t protocol;		/* [i] 0 -> SCSI , .... */
++	uint32_t subprotocol;	/* [i] 0 -> SCSI command, 1 -> SCSI task
++				   management function, .... */
++
++	uint32_t request_len;	/* [i] in bytes */
++	uint64_t request;		/* [i], [*i] {SCSI: cdb} */
++	uint64_t request_tag;	/* [i] {SCSI: task tag (only if flagged)} */
++	uint32_t request_attr;	/* [i] {SCSI: task attribute} */
++	uint32_t request_priority;	/* [i] {SCSI: task priority} */
++	uint32_t request_extra;	/* [i] {spare, for padding} */
++	uint32_t max_response_len;	/* [i] in bytes */
++	uint64_t response;		/* [i], [*o] {SCSI: (auto)sense data} */
++
++	/* "dout_": data out (to device); "din_": data in (from device) */
++	uint32_t dout_iovec_count;	/* [i] 0 -> "flat" dout transfer else
++				   dout_xfer points to array of iovec */
++	uint32_t dout_xfer_len;	/* [i] bytes to be transferred to device */
++	uint32_t din_iovec_count;	/* [i] 0 -> "flat" din transfer */
++	uint32_t din_xfer_len;	/* [i] bytes to be transferred from device */
++	uint64_t dout_xferp;	/* [i], [*i] */
++	uint64_t din_xferp;	/* [i], [*o] */
++
++	uint32_t timeout;		/* [i] units: millisecond */
++	uint32_t flags;		/* [i] bit mask */
++	uint64_t usr_ptr;		/* [i->o] unused internally */
++	uint32_t spare_in;		/* [i] */
++
++	uint32_t driver_status;	/* [o] 0 -> ok */
++	uint32_t transport_status;	/* [o] 0 -> ok */
++	uint32_t device_status;	/* [o] {SCSI: command completion status} */
++	uint32_t retry_delay;	/* [o] {SCSI: status auxiliary information} */
++	uint32_t info;		/* [o] additional information */
++	uint32_t duration;		/* [o] time to complete, in milliseconds */
++	uint32_t response_len;	/* [o] bytes of response actually written */
++	int32_t din_resid;	/* [o] din_xfer_len - actual_din_xfer_len */
++	int32_t dout_resid;	/* [o] dout_xfer_len - actual_dout_xfer_len */
++	uint64_t generated_tag;	/* [o] {SCSI: transport generated task tag} */
++	uint32_t spare_out;	/* [o] */
++
++	uint32_t padding;
++};
++
++/* UTP UPIU Transaction Codes Initiator to Target */
++enum {
++	UPIU_TRANSACTION_NOP_OUT	= 0x00,
++	UPIU_TRANSACTION_COMMAND	= 0x01,
++	UPIU_TRANSACTION_DATA_OUT	= 0x02,
++	UPIU_TRANSACTION_TASK_REQ	= 0x04,
++	UPIU_TRANSACTION_QUERY_REQ	= 0x16,
++};
++
++/* UPIU Query request function */
++enum {
++	UPIU_QUERY_FUNC_STANDARD_READ_REQUEST		= 0x01,
++	UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST		= 0x81,
++};
++
++/* Descriptor idn for Query requests */
++enum desc_idn {
++	QUERY_DESC_IDN_DEVICE		= 0x0,
++	QUERY_DESC_IDN_CONFIGURATION	= 0x1,
++	QUERY_DESC_IDN_UNIT		= 0x2,
++	QUERY_DESC_IDN_RFU_0		= 0x3,
++	QUERY_DESC_IDN_INTERCONNECT	= 0x4,
++	QUERY_DESC_IDN_STRING		= 0x5,
++	QUERY_DESC_IDN_RFU_1		= 0x6,
++	QUERY_DESC_IDN_GEOMETRY		= 0x7,
++	QUERY_DESC_IDN_POWER		= 0x8,
++	QUERY_DESC_IDN_HEALTH		= 0x9,
++	QUERY_DESC_IDN_MAX,
++};
++
++/* UTP QUERY Transaction Specific Fields OpCode */
++enum query_opcode {
++	UPIU_QUERY_OPCODE_NOP		= 0x0,
++	UPIU_QUERY_OPCODE_READ_DESC	= 0x1,
++	UPIU_QUERY_OPCODE_WRITE_DESC	= 0x2,
++	UPIU_QUERY_OPCODE_READ_ATTR	= 0x3,
++	UPIU_QUERY_OPCODE_WRITE_ATTR	= 0x4,
++	UPIU_QUERY_OPCODE_READ_FLAG	= 0x5,
++	UPIU_QUERY_OPCODE_SET_FLAG	= 0x6,
++	UPIU_QUERY_OPCODE_CLEAR_FLAG	= 0x7,
++	UPIU_QUERY_OPCODE_TOGGLE_FLAG	= 0x8,
++};
++
++/**
++ * struct utp_upiu_header - UPIU header structure
++ * @dword_0: UPIU header DW-0
++ * @dword_1: UPIU header DW-1
++ * @dword_2: UPIU header DW-2
++ */
++struct utp_upiu_header {
++	__be32 dword_0;
++	__be32 dword_1;
++	__be32 dword_2;
++};
++
++/**
++ * struct utp_upiu_query - upiu request buffer structure for
++ * query request.
++ * @opcode: command to perform B-0
++ * @idn: a value that indicates the particular type of data B-1
++ * @index: Index to further identify data B-2
++ * @selector: Index to further identify data B-3
++ * @reserved_osf: spec reserved field B-4,5
++ * @length: number of descriptor bytes to read/write B-6,7
++ * @value: Attribute value to be written DW-5
++ * @reserved: spec reserved DW-6,7
++ */
++struct utp_upiu_query {
++	uint8_t opcode;
++	uint8_t idn;
++	uint8_t index;
++	uint8_t selector;
++	__be16 reserved_osf;
++	__be16 length;
++	__be32 value;
++	__be32 reserved[2];
++};
++
++/**
++ * struct utp_upiu_cmd - Command UPIU structure
++ * @data_transfer_len: Data Transfer Length DW-3
++ * @cdb: Command Descriptor Block CDB DW-4 to DW-7
++ */
++struct utp_upiu_cmd {
++	__be32 exp_data_transfer_len;
++	uint8_t cdb[UFS_CDB_SIZE];
++};
++
++/**
++ * struct utp_upiu_req - general upiu request structure
++ * @header:UPIU header structure DW-0 to DW-2
++ * @sc: fields structure for scsi command DW-3 to DW-7
++ * @qr: fields structure for query request DW-3 to DW-7
++ */
++struct utp_upiu_req {
++	struct utp_upiu_header header;
++	union {
++		struct utp_upiu_cmd		sc;
++		struct utp_upiu_query		qr;
++		struct utp_upiu_query		tr;
++		/* use utp_upiu_query to host the 4 dwords of uic command */
++		struct utp_upiu_query		uc;
++	};
++};
++
++/* request (CDB) structure of the sg_io_v4 */
++struct ufs_bsg_request {
++	uint32_t msgcode;
++	struct utp_upiu_req upiu_req;
++};
++
++/* response (request sense data) structure of the sg_io_v4 */
++struct ufs_bsg_reply {
++	/*
++	 * The completion result. Result exists in two forms:
++	 * if negative, it is an -Exxx system errno value. There will
++	 * be no further reply information supplied.
++	 * else, it's the 4-byte scsi error result, with driver, host,
++	 * msg and status fields. The per-msgcode reply structure
++	 * will contain valid data.
++	 */
++	uint32_t result;
++
++	/* If there was reply_payload, how much was received? */
++	uint32_t reply_payload_rcv_len;
++
++	struct utp_upiu_req upiu_rsp;
++};
++
++int scsi_security_in(int fd, struct rpmb_data_frame *frame,
++			unsigned int cnt);
++int scsi_security_out(int fd, struct rpmb_data_frame *frame_in,
++			unsigned int cnt);
++int ufs_do_desc(int fd, enum desc_idn desc_id, struct ufs_bsg_request *req,
++		struct ufs_bsg_reply *rsp, enum query_opcode opcode,
++		uint8_t index, uint16_t buf_len, uint8_t *data_buf);
++#endif
+-- 
+2.45.2
+
