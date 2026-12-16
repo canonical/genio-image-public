@@ -1,0 +1,129 @@
+From 60d8060d4cd897cad14637f363d7d513b97e9e0c Mon Sep 17 00:00:00 2001
+From: Zhaoxuan Zhai <zhai.zhaoxuan@canonical.com>
+Date: Wed, 25 Nov 2026 09:32:33 +0800
+Subject: [PATCH] tee-supplicant: select the UFS RPMB region at run time
+
+The RPMB region used for UFS (SECURITY PROTOCOL SPECIFIC and the -R<region>
+suffix of the identifier hashed into the CID) was fixed at build time by
+CFG_MTK_RPMB_UFS_REG1. It has to match the region OP-TEE OS derives its key
+for, and that differs between boards (Genio 720/520 images use region 1,
+Genio 1200 region 0). A mismatch talks to the wrong region and every RPMB
+access fails the MAC check.
+
+Add --ufs-rpmb-region=<0|1> so one binary serves both. Without the option
+the region still defaults to the build-time CFG_MTK_RPMB_UFS_REG1 choice.
+---
+ tee-supplicant/src/rpmb.h           |    3 +++
+ tee-supplicant/src/rpmb_ufs.c       |   17 +++++++++++++++--
+ tee-supplicant/src/tee_supplicant.c |   12 ++++++++++++
+ tee-supplicant/src/ufs_scsi_bsg.h   |   12 +++++++-----
+ 4 files changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/tee-supplicant/src/rpmb.h b/tee-supplicant/src/rpmb.h
+index feeed5b..9936f9d 100644
+--- a/tee-supplicant/src/rpmb.h
++++ b/tee-supplicant/src/rpmb.h
+@@ -31,6 +31,9 @@
+ #include <stdint.h>
+ #include <stddef.h>
+ 
++/* Returns 0 on success, -1 if @region is not 0 or 1 */
++int rpmb_ufs_set_region(int region);
++
+ uint32_t rpmb_process_request(void *req, size_t req_size, void *rsp,
+ 			      size_t rsp_size);
+ 
+diff --git a/tee-supplicant/src/rpmb_ufs.c b/tee-supplicant/src/rpmb_ufs.c
+index 3d5deed..d70dbb7 100644
+--- a/tee-supplicant/src/rpmb_ufs.c
++++ b/tee-supplicant/src/rpmb_ufs.c
+@@ -70,11 +70,24 @@ struct rpmb_req {
+ #define RPMB_LBC_FILE "/sys/class/scsi_device/" RPMB_SCSI_DEV \
+ 	"/device/unit_descriptor/logical_block_count"
+ 
++/*
++ * Defaults to the build-time CFG_MTK_RPMB_UFS_REG1 choice so existing builds
++ * behave as before; --ufs-rpmb-region overrides it.
++ */
+ #if defined(CFG_MTK_RPMB_UFS_REG1)
+-#define RPMB_REGION	1
++int rpmb_ufs_region = 1;
+ #else
+-#define RPMB_REGION	0
++int rpmb_ufs_region = 0;
+ #endif
++#define RPMB_REGION	rpmb_ufs_region
++
++int rpmb_ufs_set_region(int region)
++{
++	if (region != 0 && region != 1)
++		return -1;
++	rpmb_ufs_region = region;
++	return 0;
++}
+ /* Response to device info request */
+ struct rpmb_dev_info {
+ 	uint8_t cid[RPMB_CID_SZ];
+diff --git a/tee-supplicant/src/tee_supplicant.c b/tee-supplicant/src/tee_supplicant.c
+index 850ab6f..4ed0f75 100644
+--- a/tee-supplicant/src/tee_supplicant.c
++++ b/tee-supplicant/src/tee_supplicant.c
+@@ -501,9 +501,14 @@ static int usage(int status)
+ 			supplicant_params.plugin_load_path);
+ 	fprintf(stderr, "\t-r, --rpmb-cid: RPMB device identification register "
+ 			"(CID) in hexadecimal\n");
++	fprintf(stderr, "\t    --ufs-rpmb-region: UFS RPMB region, 0 or 1. Must match "
++			"the OP-TEE OS configuration\n");
+ 	return status;
+ }
+ 
++/* Long-only option, outside the range of the short option characters */
++#define OPT_UFS_RPMB_REGION 0x100
++
+ static uint32_t process_rpmb(size_t num_params, struct tee_ioctl_param *params)
+ {
+ 	TEEC_SharedMemory req;
+@@ -812,6 +817,7 @@ int main(int argc, char *argv[])
+ 		{ "ta-dir",          required_argument, 0, 't' },
+ 		{ "plugin-path",     required_argument, 0, 'p' },
+ 		{ "rpmb-cid",        required_argument, 0, 'r' },
++		{ "ufs-rpmb-region", required_argument, 0, OPT_UFS_RPMB_REGION },
+ 		{ 0, 0, 0, 0 }
+ 	};
+ 
+@@ -836,6 +842,12 @@ int main(int argc, char *argv[])
+ 			case 'r':
+ 				supplicant_params.rpmb_cid = optarg;
+ 				break;
++			case OPT_UFS_RPMB_REGION:
++				if (rpmb_ufs_set_region(atoi(optarg))) {
++					fprintf(stderr, "Invalid --ufs-rpmb-region %s\n", optarg);
++					return usage(EXIT_FAILURE);
++				}
++				break;
+ 			default:
+ 				return usage(EXIT_FAILURE);
+ 		}
+diff --git a/tee-supplicant/src/ufs_scsi_bsg.h b/tee-supplicant/src/ufs_scsi_bsg.h
+index 9ad2676..46a0bc4 100644
+--- a/tee-supplicant/src/ufs_scsi_bsg.h
++++ b/tee-supplicant/src/ufs_scsi_bsg.h
+@@ -21,11 +21,13 @@
+ #define SECURITY_PROTOCOL_OUT	0xb5
+ #define UFS_CDM_SIZE		12
+ #define SECURITY_PROTOCOL		0xEC
+-#if defined(CFG_MTK_RPMB_UFS_REG1)
+-#define SECURITY_PROTOCOL_SPECIFIC	0x0101
+-#else
+-#define SECURITY_PROTOCOL_SPECIFIC	0x1
+-#endif
++/*
++ * The RPMB region is selected at run time (see rpmb_ufs_set_region()); it
++ * must match the region OP-TEE OS derives its key for. Region 0 is addressed
++ * with 0x0001 and region 1 with 0x0101.
++ */
++extern int rpmb_ufs_region;
++#define SECURITY_PROTOCOL_SPECIFIC	(rpmb_ufs_region ? 0x0101 : 0x0001)
+ #define SG_DXFER_NONE (-1)      /* e.g. a SCSI Test Unit Ready command */
+ #define SG_DXFER_TO_DEV (-2)    /* e.g. a SCSI WRITE command */
+ #define SG_DXFER_FROM_DEV (-3)  /* e.g. a SCSI READ command */

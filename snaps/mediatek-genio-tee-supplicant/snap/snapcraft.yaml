@@ -1,0 +1,109 @@
+name: mediatek-genio-tee-supplicant
+base: core24
+summary: OP-TEE supplicant with MediaTek Genio UFS/eMMC RPMB support
+description: |
+  Runs tee-supplicant for OP-TEE on MediaTek Genio boards. OP-TEE OS relies
+  on it for RPMB and secure storage, which OP-TEE xtest needs. Ubuntu Core
+  boot and FDE do not need it (the FDE TA is an early TA), so it ships as a
+  separate snap instead of in the gadget.
+
+  The RPMB backend (eMMC or UFS) and the UFS RPMB region are picked from the
+  board at start-up; override them with `snap set`.
+version: '3.19.0'
+license: BSD-2-Clause
+confinement: devmode # see the README: RPMB device nodes have no interface yet
+grade: devel
+
+platforms:
+  arm64:
+    build-on: [amd64, arm64]
+    build-for: [arm64]
+
+apps:
+  tee-supplicant:
+    command: bin/tee-supplicant-wrapper
+    daemon: simple
+    restart-condition: always
+    environment:
+      LD_LIBRARY_PATH: $SNAP/usr/lib
+    plugs: [tee]
+
+# TAs and supplicant plugins come from other snaps through content
+# interfaces. tee-supplicant looks in every directory mounted below
+# $SNAP/providers (see the wrapper). "optee-ta" is the interface for new snaps,
+# "xtest" is the one the existing x-test snap exports.
+plugs:
+  optee-ta:
+    interface: content
+    content: optee-ta
+    target: $SNAP/providers/optee-ta
+  xtest:
+    interface: content
+    content: xtest
+    target: $SNAP/providers/xtest
+
+parts:
+  # The patches are a part of their own so that changing one rebuilds
+  # optee-client: snapcraft only rebuilds a part when its own inputs or those
+  # of a part it comes after change, and it does not look at files that the
+  # build script reads straight from the project directory.
+  patches:
+    plugin: dump
+    source: patches/
+    organize:
+      '*': patches/
+    prime: [-patches]
+
+  optee-client:
+    after: [patches]
+    plugin: nil
+    source: https://github.com/OP-TEE/optee_client.git
+    source-tag: 3.19.0
+    source-depth: 1
+    build-environment:
+      - CROSS_COMPILE: ${CRAFT_ARCH_TRIPLET_BUILD_FOR}-
+    override-build: |
+      for p in "${CRAFT_STAGE}"/patches/*.patch; do
+        patch -p1 < "$p"
+      done
+      # Build only libteec and the supplicant: the top-level Makefile also
+      # builds libteeacl, which needs a target libuuid we have no use for.
+      # CC is set by hand because the sub-makefiles ignore CROSS_COMPILE.
+      make -C libteec CC="${CROSS_COMPILE}gcc" AR="${CROSS_COMPILE}ar"
+      # RPMB_EMU=0: the default emulates RPMB in software, but OP-TEE OS on
+      # the board talks to the real RPMB.
+      # The supplicant opens "<prefix>/<--ta-dir>/<uuid>.ta" for each prefix of
+      # CFG_TEE_CLIENT_LOAD_PATH in turn, and rereads the files on every
+      # request. The prefixes are the hand-copied TA directory and the mount
+      # points of the content plugs: snapd mounts the first provider of a plug
+      # at providers/<plug> and further ones at providers/<plug>-2, -3, ...
+      # "current" is used because the revision is not known at build time.
+      p=/snap/${CRAFT_PROJECT_NAME}/current/providers
+      prefixes=/var/snap/${CRAFT_PROJECT_NAME}/common
+      for plug in optee-ta xtest; do
+        for n in "" -2 -3 -4; do prefixes="$prefixes:$p/$plug$n"; done
+      done
+      make -C tee-supplicant CC="${CROSS_COMPILE}gcc" RPMB_EMU=0 \
+        CFG_WERROR=0 CFG_TEE_SUPP_LOG_LEVEL=1 CFG_TEE_CLIENT_LOAD_PATH="$prefixes"
+      install -D -m 0755 out/tee-supplicant/tee-supplicant \
+        "${CRAFT_PART_INSTALL}/usr/sbin/tee-supplicant"
+      install -D -m 0755 out/libteec/libteec.so.1.0.0 \
+        "${CRAFT_PART_INSTALL}/usr/lib/libteec.so.1.0.0"
+      ln -s libteec.so.1.0.0 "${CRAFT_PART_INSTALL}/usr/lib/libteec.so.1"
+      "${CROSS_COMPILE}strip" "${CRAFT_PART_INSTALL}/usr/sbin/tee-supplicant"
+    build-packages:
+      - make
+      - patch
+      - on amd64 to arm64:
+          - gcc-aarch64-linux-gnu
+
+  wrapper:
+    plugin: dump
+    source: wrapper/
+    organize:
+      tee-supplicant-wrapper: bin/tee-supplicant-wrapper
+    # A content plug can only be mounted on a directory that already exists in
+    # the read-only snap.
+    override-prime: |
+      craftctl default
+      mkdir -p "${CRAFT_PRIME}/providers/optee-ta" "${CRAFT_PRIME}/providers/xtest"

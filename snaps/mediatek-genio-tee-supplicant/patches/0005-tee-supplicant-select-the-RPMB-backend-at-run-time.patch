@@ -1,0 +1,211 @@
+Description: tee-supplicant: select the RPMB backend at run time
+ The UFS RPMB code replaces rpmb.c, so a supplicant built with it can no longer
+ serve an eMMC board. Build both into one binary instead: each backend exports
+ its entry point under its own name (rpmb_emmc_process_request and
+ rpmb_ufs_process_request) and the new rpmb_backend.c dispatches between them.
+ .
+ The backend is chosen with --rpmb-backend=emmc|ufs, and is emmc, as in the
+ stock supplicant, when the option is not given. It is picked by the caller
+ because the board image fixes it and it cannot be probed from here.
+ .
+ The UFS backend is always built, so the CFG_MTK_RPMB_UFS switch that the
+ UFS RPMB patch added to the CMake build is gone.
+Author: Zhaoxuan Zhai <zhai.zhaoxuan@canonical.com>
+Forwarded: not-needed
+Last-Update: 2026-11-26
+
+diff --git a/config.mk b/config.mk
+index 24904af..bd6f964 100644
+--- a/config.mk
++++ b/config.mk
+@@ -36,6 +36,11 @@ CFG_TEE_CLIENT_LOG_FILE ?= $(CFG_TEE_FS_PARENT_PATH)/teec.log
+ #   --ta-dir option).
+ CFG_TEE_CLIENT_LOAD_PATH ?= /lib
+ 
++# CFG_MTK_RPMB_UFS_REG1
++#   Default UFS RPMB region: n for region 0, y for region 1. It must match the
++#   OP-TEE OS and can be changed at run time with --ufs-rpmb-region.
++CFG_MTK_RPMB_UFS_REG1 ?= n
++
+ # CFG_TEE_SUPP_PLUGINS
+ #   Enable (y) or disable (n) TEE supplicant plugin support
+ CFG_TEE_SUPP_PLUGINS ?= y
+diff --git a/tee-supplicant/CMakeLists.txt b/tee-supplicant/CMakeLists.txt
+index f966bb9..b241851 100644
+--- a/tee-supplicant/CMakeLists.txt
++++ b/tee-supplicant/CMakeLists.txt
+@@ -33,12 +33,8 @@ set (SRC
+ 	src/teec_ta_load.c
+ )
+ 
+-if (CFG_MTK_RPMB_UFS)
+-	set (SRC ${SRC} src/rpmb_ufs.c
+-		src/ufs_scsi_bsg.c)
+-else()
+-	set (SRC ${SRC} src/rpmb.c)
+-endif()
++set (SRC ${SRC} src/rpmb.c src/rpmb_ufs.c src/rpmb_backend.c
++	src/ufs_scsi_bsg.c)
+ 
+ if (CFG_GP_SOCKETS)
+ 	set (SRC ${SRC} src/tee_socket.c)
+diff --git a/tee-supplicant/Makefile b/tee-supplicant/Makefile
+index b862a7e..63074d0 100644
+--- a/tee-supplicant/Makefile
++++ b/tee-supplicant/Makefile
+@@ -18,6 +18,9 @@ TEES_SRCS	:= tee_supplicant.c \
+ 		   teec_ta_load.c \
+ 		   tee_supp_fs.c \
+ 		   rpmb.c \
++		   rpmb_ufs.c \
++		   rpmb_backend.c \
++		   ufs_scsi_bsg.c \
+ 		   handle.c
+ 
+ ifeq ($(CFG_GP_SOCKETS),y)
+@@ -57,6 +60,9 @@ endif
+ ifeq ($(CFG_TA_TEST_PATH),y)
+ TEES_CFLAGS	+= -DCFG_TA_TEST_PATH=1
+ endif
++ifeq ($(CFG_MTK_RPMB_UFS_REG1),y)
++TEES_CFLAGS	+= -DCFG_MTK_RPMB_UFS_REG1
++endif
+ TEES_FILE	:= $(OUT_DIR)/$(PACKAGE_NAME)
+ TEES_LFLAGS    := $(LDFLAGS) -L$(OUT_DIR)/../libteec -lteec
+ 
+diff --git a/tee-supplicant/src/rpmb.c b/tee-supplicant/src/rpmb.c
+index 7643ed6..7820d18 100644
+--- a/tee-supplicant/src/rpmb.c
++++ b/tee-supplicant/src/rpmb.c
+@@ -976,8 +976,8 @@ static uint32_t rpmb_process_request_unlocked(void *req, size_t req_size,
+ }
+ 
+ 
+-uint32_t rpmb_process_request(void *req, size_t req_size, void *rsp,
+-			      size_t rsp_size)
++uint32_t rpmb_emmc_process_request(void *req, size_t req_size, void *rsp,
++				   size_t rsp_size)
+ {
+ 	uint32_t res = 0;
+ 
+diff --git a/tee-supplicant/src/rpmb.h b/tee-supplicant/src/rpmb.h
+index 9936f9d..37f259b 100644
+--- a/tee-supplicant/src/rpmb.h
++++ b/tee-supplicant/src/rpmb.h
+@@ -34,6 +34,15 @@
+ /* Returns 0 on success, -1 if @region is not 0 or 1 */
+ int rpmb_ufs_set_region(int region);
+ 
++/* Returns 0 on success, -1 if @name is not "emmc" or "ufs" */
++int rpmb_set_backend(const char *name);
++
++/* The two backends; rpmb_process_request() dispatches between them */
++uint32_t rpmb_emmc_process_request(void *req, size_t req_size, void *rsp,
++				   size_t rsp_size);
++uint32_t rpmb_ufs_process_request(void *req, size_t req_size, void *rsp,
++				  size_t rsp_size);
++
+ uint32_t rpmb_process_request(void *req, size_t req_size, void *rsp,
+ 			      size_t rsp_size);
+ 
+diff --git a/tee-supplicant/src/rpmb_backend.c b/tee-supplicant/src/rpmb_backend.c
+new file mode 100644
+index 0000000..dc235df
+--- /dev/null
++++ b/tee-supplicant/src/rpmb_backend.c
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: BSD-2-Clause
++/*
++ * Copyright (c) 2026, Canonical Ltd.
++ */
++
++/*
++ * The eMMC and UFS RPMB implementations are both built in and each exports its
++ * entry point under its own name. The backend cannot be probed from here: it
++ * is fixed by the board image, so the caller picks it with --rpmb-backend.
++ */
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#include <rpmb.h>
++
++/* The stock behaviour, so that an unconfigured supplicant is unchanged */
++static uint32_t (*process_request)(void *, size_t, void *, size_t) =
++	rpmb_emmc_process_request;
++
++/* Called once while parsing options, before any request is served */
++int rpmb_set_backend(const char *name)
++{
++	if (!strcmp(name, "emmc"))
++		process_request = rpmb_emmc_process_request;
++	else if (!strcmp(name, "ufs"))
++		process_request = rpmb_ufs_process_request;
++	else
++		return -1;
++
++	return 0;
++}
++
++uint32_t rpmb_process_request(void *req, size_t req_size, void *rsp,
++			      size_t rsp_size)
++{
++	return process_request(req, req_size, rsp, rsp_size);
++}
+diff --git a/tee-supplicant/src/rpmb_ufs.c b/tee-supplicant/src/rpmb_ufs.c
+index d70dbb7..b84e1d3 100644
+--- a/tee-supplicant/src/rpmb_ufs.c
++++ b/tee-supplicant/src/rpmb_ufs.c
+@@ -706,8 +706,8 @@ static uint32_t rpmb_process_request_unlocked(void *req, size_t req_size,
+ }
+ 
+ 
+-uint32_t rpmb_process_request(void *req, size_t req_size, void *rsp,
+-			      size_t rsp_size)
++uint32_t rpmb_ufs_process_request(void *req, size_t req_size, void *rsp,
++				  size_t rsp_size)
+ {
+ 	uint32_t res = 0;
+ 
+diff --git a/tee-supplicant/src/tee_supplicant.c b/tee-supplicant/src/tee_supplicant.c
+index 4ed0f75..e162831 100644
+--- a/tee-supplicant/src/tee_supplicant.c
++++ b/tee-supplicant/src/tee_supplicant.c
+@@ -501,6 +501,7 @@ static int usage(int status)
+ 			supplicant_params.plugin_load_path);
+ 	fprintf(stderr, "\t-r, --rpmb-cid: RPMB device identification register "
+ 			"(CID) in hexadecimal\n");
++	fprintf(stderr, "\t    --rpmb-backend: RPMB storage, emmc or ufs [emmc]\n");
+ 	fprintf(stderr, "\t    --ufs-rpmb-region: UFS RPMB region, 0 or 1. Must match "
+ 			"the OP-TEE OS configuration\n");
+ 	return status;
+@@ -508,6 +509,7 @@ static int usage(int status)
+ 
+ /* Long-only option, outside the range of the short option characters */
+ #define OPT_UFS_RPMB_REGION 0x100
++#define OPT_RPMB_BACKEND 0x101
+ 
+ static uint32_t process_rpmb(size_t num_params, struct tee_ioctl_param *params)
+ {
+@@ -817,6 +819,7 @@ int main(int argc, char *argv[])
+ 		{ "ta-dir",          required_argument, 0, 't' },
+ 		{ "plugin-path",     required_argument, 0, 'p' },
+ 		{ "rpmb-cid",        required_argument, 0, 'r' },
++		{ "rpmb-backend",   required_argument, 0, OPT_RPMB_BACKEND },
+ 		{ "ufs-rpmb-region", required_argument, 0, OPT_UFS_RPMB_REGION },
+ 		{ 0, 0, 0, 0 }
+ 	};
+@@ -842,6 +845,12 @@ int main(int argc, char *argv[])
+ 			case 'r':
+ 				supplicant_params.rpmb_cid = optarg;
+ 				break;
++			case OPT_RPMB_BACKEND:
++				if (rpmb_set_backend(optarg)) {
++					fprintf(stderr, "Invalid --rpmb-backend %s\n", optarg);
++					return usage(EXIT_FAILURE);
++				}
++				break;
+ 			case OPT_UFS_RPMB_REGION:
+ 				if (rpmb_ufs_set_region(atoi(optarg))) {
+ 					fprintf(stderr, "Invalid --ufs-rpmb-region %s\n", optarg);

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Plugins are only read when the supplicant starts, and snapd does not restart
+# it when a provider is connected. TAs need nothing: they are looked up on
+# every request.
+for f in "$SNAP"/providers/*/usr/lib/tee-supplicant/plugins/*.plugin; do
+    if [ -e "$f" ]; then
+        snapctl restart "$SNAP_INSTANCE_NAME.tee-supplicant"
+        break
+    fi
+done

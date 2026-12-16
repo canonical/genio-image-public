@@ -1,0 +1,42 @@
+From ce22299b79c9492a2c201f363b1f8ba63d0d2680 Mon Sep 17 00:00:00 2001
+From: Zhaoxuan Zhai <zhai.zhaoxuan@canonical.com>
+Date: Wed, 16 Dec 2026 10:06:29 +0800
+Subject: [PATCH] tee-supplicant: fix two bugs of the UFS RPMB support
+
+read_cid() reads fd in its cleanup path even when open() failed, so the
+descriptor was uninitialised and an unrelated one could be closed. Start
+it at -1, which the existing "fd >= 0" check expects.
+
+rpmb_data_req() converts the type of the first request frame from big
+endian, but compared the type of the others as it is on the wire. On a
+little endian CPU a request of more than one frame was always rejected.
+Convert them the same way.
+---
+ tee-supplicant/src/rpmb_ufs.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/tee-supplicant/src/rpmb_ufs.c b/tee-supplicant/src/rpmb_ufs.c
+index b84e1d3..13ada41 100644
+--- a/tee-supplicant/src/rpmb_ufs.c
++++ b/tee-supplicant/src/rpmb_ufs.c
+@@ -375,7 +375,7 @@ static TEEC_Result read_cid(uint8_t *cid)
+ 	uint8_t sn[QUERY_DESC_BUF_SIZE];
+ 	char id[UFS_RPMB_ID];
+ 	int len;
+-	int fd;
++	int fd = -1;
+ 
+ 	fd = open("/dev/bsg/ufs-bsg0", O_RDONLY);
+ 	if (fd < 0)
+@@ -571,7 +571,7 @@ static uint32_t rpmb_data_req(int fd, struct rpmb_data_frame *req_frm,
+ 	struct rpmb_data_frame *align_rsp = NULL;
+ 
+ 	for (i = 1; i < req_nfrm; i++) {
+-		if (req_frm[i].req_resp != req_resp) {
++		if (be16toh(req_frm[i].req_resp) != req_resp) {
+ 			EMSG("All request frames shall be of the same type");
+ 			return TEEC_ERROR_BAD_PARAMETERS;
+ 		}
+-- 
+2.53.0
+

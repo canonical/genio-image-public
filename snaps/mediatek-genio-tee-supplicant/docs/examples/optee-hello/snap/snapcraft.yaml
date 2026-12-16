@@ -1,0 +1,84 @@
+name: optee-hello-example
+base: core24
+version: '3.19.0'
+summary: Example application snap that ships its own OP-TEE TA
+description: |
+  Builds the optee_examples hello_world host application and TA. The TA is
+  exported through the "optee-ta" content interface so that
+  mediatek-genio-tee-supplicant can serve it to OP-TEE OS.
+license: BSD-2-Clause
+confinement: strict
+grade: devel
+
+platforms:
+  arm64:
+    build-on: [arm64]
+    build-for: [arm64]
+
+apps:
+  hello:
+    command: bin/optee_example_hello_world
+    plugs: [tee]
+
+slots:
+  optee-ta:
+    interface: content
+    content: optee-ta
+    read:
+      - $SNAP/optee-ta
+
+parts:
+  # Only the TA development kit is needed, not OP-TEE OS itself. The TA must
+  # be built from the same optee_os release as the board runs (3.19 here).
+  optee-os:
+    plugin: nil
+    source: https://github.com/OP-TEE/optee_os.git
+    source-tag: 3.19.0
+    source-depth: 1
+    build-packages:
+      - make
+      - gcc
+      - python3-cryptography
+      - python3-pyelftools
+    override-build: |
+      make -j"$(nproc)" PLATFORM=vexpress-qemu_armv8a CFG_ARM64_core=y \
+        CFG_USER_TA_TARGETS=ta_arm64 CROSS_COMPILE64=aarch64-linux-gnu- \
+        O="${CRAFT_PART_BUILD}/out" ta_dev_kit
+      mkdir -p "${CRAFT_PART_INSTALL}/devkit"
+      cp -a "$(find "${CRAFT_PART_BUILD}/out" -maxdepth 2 -name export-ta_arm64)/." \
+        "${CRAFT_PART_INSTALL}/devkit/"
+    prime: [-devkit]
+
+  optee-client:
+    plugin: nil
+    source: https://github.com/OP-TEE/optee_client.git
+    source-tag: 3.19.0
+    source-depth: 1
+    build-packages: [make, gcc]
+    override-build: |
+      make -C libteec CC=gcc AR=ar
+      # Static, so the example needs no libteec in the snap.
+      install -D -m 0644 out/libteec/libteec.a "${CRAFT_PART_INSTALL}/teec/lib/libteec.a"
+      install -d "${CRAFT_PART_INSTALL}/teec/include"
+      cp public/*.h libteec/include/*.h "${CRAFT_PART_INSTALL}/teec/include/"
+    prime: [-teec]
+
+  hello:
+    after: [optee-os, optee-client]
+    plugin: nil
+    source: https://github.com/linaro-swg/optee_examples.git
+    source-tag: 3.19.0
+    source-depth: 1
+    build-packages: [make, gcc]
+    override-build: |
+      cd hello_world
+      make -C ta CROSS_COMPILE=aarch64-linux-gnu- LDFLAGS="" \
+        TA_DEV_KIT_DIR="${CRAFT_STAGE}/devkit"
+      make -C host CROSS_COMPILE=aarch64-linux-gnu- \
+        TEEC_EXPORT="${CRAFT_STAGE}/teec"
+      install -D -m 0755 host/optee_example_hello_world \
+        "${CRAFT_PART_INSTALL}/bin/optee_example_hello_world"
+      # <dir>/lib/optee_armtz is where mediatek-genio-tee-supplicant looks
+      # for TAs, the same layout as OP-TEE uses on a root filesystem.
+      install -D -m 0444 ta/8aaaf200-2450-11e4-abe2-0002a5d5c51b.ta \
+        "${CRAFT_PART_INSTALL}/optee-ta/lib/optee_armtz/8aaaf200-2450-11e4-abe2-0002a5d5c51b.ta"
