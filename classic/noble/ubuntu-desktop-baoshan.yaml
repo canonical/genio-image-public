@@ -68,6 +68,7 @@ customization:
     - name: libmali-mtk-8189
     - name: libmali-mtk-8195
     - name: libmali-mtk-8365
+    - name: libmali-mtk-8366
     # common packages for Genio platforms
     - name: linux-firmware-mediatek-genio
     - name: mediatek-mdpd
