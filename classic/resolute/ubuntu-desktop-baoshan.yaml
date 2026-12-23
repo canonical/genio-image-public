@@ -60,6 +60,8 @@ customization:
     # signed EFI boot chain
     - name: grub-efi-arm64-signed
     - name: shim-signed
+    # Mali driver and userspace for the Genio Pro G5100 (mt8894)
+    - name: libmali-mtk-8894
     # firmware and defaults of the Genio platforms
     - name: linux-firmware-mediatek-genio
     - name: mediatek-genio-defaults
