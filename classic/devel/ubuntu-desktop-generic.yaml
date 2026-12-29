@@ -53,6 +53,10 @@ customization:
     # and ubuntu-image (enforce mode) rejects the image when they are not seeded explicitly.
     - name: gnome-core26
     - name: mesa-2604
+    # Thunderbird still needs the gnome-46-2404 and mesa-2404 providers, which the
+    # tenacious desktop-minimal seed dropped when it moved to the core26 stack.
+    - name: gnome-46-2404
+    - name: mesa-2404
   extra-packages:
     # signed EFI boot chain
     - name: grub-efi-arm64-signed
